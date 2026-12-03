@@ -112,23 +112,46 @@ The local transcripts and comparison are in `output/nafay-quality/asset-name-pro
 
 ## PHPUnit coverage
 
-PHPUnit 11.5.55 with PHP 8.5.4 and Xdebug 3.5.0 passed 32 tests and 126 assertions. The table reports executable lines and branches observed by Xdebug.
+PHPUnit 11.5.55 with PHP 8.5.4 and Xdebug 3.5.0 passed 52 tests and 241 assertions. The table reports executable lines and branches observed by Xdebug path coverage. Branches of the closures inside the controller methods (the locked checkout and check-in transactions) are counted with the method that defines them.
 
 | Method | Executable lines | Branches |
 | --- | ---: | ---: |
 | `Asset::availableForCheckout()` | 6/6 | 11/11 |
-| `Asset::checkOut()` | 25/28 | 25/29 |
-| `AssetCheckoutRequest::rulesArray()` | 20/20 | 3/3 |
-| REST `AssetsController::checkout()` | 34/48 | 23/37 |
-| REST `AssetsController::checkin()` | 74/85 | 6/7 |
+| `Asset::checkOut()` | 28/28 | 28/28 (one compiler branch excluded, see below) |
+| `AssetCheckoutRequest::rulesArray()` | 21/21 | 3/3 |
+| REST `AssetsController::checkout()` | 48/48 | 42/42 |
+| REST `AssetsController::checkin()` | 85/85 | 49/49 |
 | `CheckoutablePermissionsPolicy::checkout()` | 1/1 | 1/1 |
 | `CheckoutablePermissionsPolicy::checkin()` | 1/1 | 1/1 |
 
-The uncovered model lines handle checkout to the asset itself, checkout to a location, and lookup by numeric administrator ID. These are outside the ordinary technician-to-student workflow. The REST controllers also serve other asset flows, such as location and asset assignees, explicit relocation, licenses, and pending acceptance cleanup. Their method totals include those paths and expose gaps even within related flows, such as a deleted student target, a historical return, a concurrent return between the initial check and database lock, and a failed save. The observed repeat-return scenario covers a sequential repeat.
+`check_coverage.php` fails the build unless every method above reaches 100% of its lines and branches.
+
+`tests/team/WhiteBox/LoanBranchCoverageTest.php` closed the earlier gaps (162/190 lines, 70/89 branches):
+
+| Gap | Test and assertion |
+| --- | --- |
+| Checkout to the asset itself | `CheckoutNotAllowed` is thrown and the counter stays at 0. |
+| Location target, numeric operator ID | The location becomes the assignee and the asset location; the event names that operator. |
+| Failed model save | `checkOut()` returns false, no event, no assignment. |
+| Location and asset targets through the API, status and requestable fields | Saved assignee type, location (current or home location of a target asset) and status. |
+| Borrower with and without a location | The asset takes the borrower's location only when there is one. |
+| Target deleted or removed after validation (user, asset, location) | Error naming the target type; no assignment, counter or history row. |
+| Borrower in another company with full company support | `general.error_user_company` error; nothing saved. |
+| Simultaneous loan between the first read and the locked re-read | `checkout.error`; the rival loan is kept and no event is written. |
+| Return with name, location, default location, status and historical date; licence seat and pending acceptance | All fields saved, seat released, acceptance deleted, history dated 2025-01-10. |
+| `clear_name=1` | The name is cleared on return. |
+| Asset deleted during the return request | `already_checked_in` error; the loan and history are unchanged. |
+| Failed save on return | `checkin.error`; the loan is kept and no return is recorded. |
+
+The races are reproduced deterministically: a one-shot `Gate::before` hook makes the change inside the controller's own `authorize()` call, after validation and before the locked re-read. A failed save is forced with an `Asset::saving` listener that returns false.
+
+**Excluded branch.** In `Asset::checkOut()` the line `if ($checkout_at && strpos($checkout_at, date('Y-m-d')) === false)` has one branch Xdebug never reports as hit. PHP 8.4+ compiles an unqualified `strpos()` inside a namespace to `JMP_FRAMELESS`: one path calls `App\Models\strpos()` if such a function exists, the other calls the built-in. No namespaced `strpos()` exists, so that path cannot run. A standalone probe reproduces it: the same condition in the global namespace has no unhit branch after the null, same-day and historical inputs; inside `namespace Probe;` the same three inputs leave exactly one unhit branch. `check_coverage.php` excludes such a branch only when its sibling path was executed and the line has an unqualified frameless built-in call, and it lists every exclusion in `scoped-coverage.json`.
 
 ## Mutation evidence
 
 Infection 0.35.12 mutated covered statements in `app/Models/Asset.php` using the isolated SQLite test suite. The initial run had 210 mutants, with 78 killed and 132 surviving, for **37.14% MSI**. The expanded suite covered two additional mutation sites and killed 105 of 212 mutants, for **49.53% MSI**. There were 107 survivors in the final run. Both custom mutants triggered test assertion failures in both runs, with zero tool errors or timeouts.
+
+After the branch-coverage tests were added, the same command generated 216 mutants and killed 108 (**50% MSI**, 100% mutation code coverage, zero errors or timeouts). The four new mutants come from code the new tests now reach.
 
 | Team operator | Domain-specific change | Assertion that detects it |
 | --- | --- | --- |
@@ -180,7 +203,17 @@ The local scan used SonarQube Community Build 26.11.0.134175 and the default Son
 | Overall coverage / line coverage | 0.9% / 0.9% | The team covers two workflows within a much larger application. Use the Xdebug method report for branch coverage of the loan rules. |
 | Built-in gate | OK | The final local scan evaluated zero new-code violations and 0.0% new-code duplication. CI also enforces absolute limits against the pinned baseline. |
 
-The Sonar step checks for zero blockers, reliability C or better, and security D or better on this pinned baseline. The project gate independently requires complete statement and branch coverage of checkout eligibility, checkout validation rules, and the two scoped permission decisions. It also requires both custom mutations to trigger test assertion failures and sets a 49% MSI floor below the improved score of 49.53%.
+### Gate thresholds and why
+
+| Gate | Threshold | Evidence behind the choice |
+| --- | --- | --- |
+| Coverage | 100% of statements and branches of the seven scoped methods | The manual asks for 100% of server-side business logic. The suite reaches it, so any new untested line or branch in the loan rules fails the build instead of lowering an average. |
+| Mutation | MSI ≥ 50% on `Asset.php`, and both custom mutants killed by an assertion | The measured score is exactly 50% (108/216). The floor is set at the measured value so one lost kill fails the gate. Only 2 of the 108 survivors are in the two loan-rule methods (`availableForCheckout()`: the equivalent mutant; `checkOut()`: the untested sign-in-place flag). The rest are in `Asset.php` code outside the two workflows, led by image URLs (15), company and location query scopes (14 each), calendar events (8), model boot hooks (7) and warranty dates (7). A higher floor would demand tests outside the scope. The custom mutants are checked separately because they model the two defects that matter most: a wrong eligibility field and the 191-character truncation. |
+| SonarQube | Zero blocker issues, reliability C or better, security D or better, and the built-in new-code gate | C and D are the ratings of the untouched upstream baseline (10 bugs and 22 vulnerabilities in inherited code). Stricter absolute ratings would fail on code the team did not write. Any new blocker or any rating drop below the baseline fails. New code must pass Sonar way. |
+
+### Merge and deployment blocking
+
+`main` requires the `SQE quality gate` check, so a failing run blocks the merge. The `deploy` job (Deploy lab release) has `needs: [gate]` and no `always()`, so when the gate fails or is skipped the job is skipped and no release bundle is published. On a pull request it publishes to the `lab-preview` environment, and on `main` to `campus-lab`.
 
 ## GitHub evidence
 
@@ -192,11 +225,12 @@ Commit `2099f1df25` restored the migration overlay on the same proof PR. The hos
 
 ## Coursework handoff
 
-Add the partial controller coverage and check-in concurrency gap to the shared test report when the group assesses release risk. Include the observed hosted gate result and the fresh MariaDB comparison. Record personal time and teammate review in the group log as those activities occur.
+The controller coverage gaps are closed (see PHPUnit coverage). Include the observed hosted gate result and the fresh MariaDB comparison. Record personal time and teammate review in the group log as those activities occur.
 
 | AI tool | Work assisted | Evidence checked in this session |
 | --- | --- | --- |
 | OpenAI Codex | Rule and test design, PHPUnit and Playwright implementation, mutation and SonarQube runners, CI configuration, and evidence drafting. | Executed PHPUnit, Chromium, API smoke, Infection, and SonarQube against synthetic fixtures. Verified the required status check, the failed read-back assertion, and GitHub's blocked merge state. |
+| Claude Code | Branch-coverage tests, the 100% coverage gate, the gated deploy job and the threshold table. | Ran the suite and Infection in the Docker test image and reproduced the excluded compiler branch with a probe. Full record: `tests/team/nafay-hours-and-ai-use.md`. |
 
 ## Reproduction
 
@@ -208,7 +242,7 @@ $evidence = (Resolve-Path output/nafay-quality).Path
 docker build -t sqe-php-quality -f tests/team/Dockerfile.quality .
 docker run --rm -e XDEBUG_MODE=coverage -v "${evidence}:/evidence" sqe-php-quality vendor/bin/phpunit -c tests/team/phpunit.xml --path-coverage --coverage-php /evidence/coverage.cov --coverage-clover /evidence/clover.xml --log-junit /evidence/phpunit-junit.xml
 docker run --rm -v "${evidence}:/evidence" sqe-php-quality php tests/team/check_coverage.php
-docker run --rm -e XDEBUG_MODE=coverage -v "${evidence}:/evidence" sqe-php-quality /opt/sqe-infection/vendor/bin/infection --configuration=tests/team/infection.json5 --only-covering-test-cases --threads=4 --min-msi=49 --logger-summary-json=/evidence/infection-final-summary.json Asset.php
+docker run --rm -e XDEBUG_MODE=coverage -v "${evidence}:/evidence" sqe-php-quality /opt/sqe-infection/vendor/bin/infection --configuration=tests/team/infection.json5 --only-covering-test-cases --threads=4 --min-msi=50 --logger-summary-json=/evidence/infection-final-summary.json Asset.php
 python -B tests/team/check_mutation.py
 python -B tests/team/run_sonar.py --require-gate
 npm ci --prefix tests/team/browser

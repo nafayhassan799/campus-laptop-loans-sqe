@@ -45,7 +45,7 @@ jobs:
             -v "${{ github.workspace }}/output/nafay-quality:/evidence" sqe-php-quality \
             /opt/sqe-infection/vendor/bin/infection --configuration=tests/team/infection.json5 \
               --threads=4 --only-covering-test-cases --no-progress --show-mutations=0 \
-              --min-msi=49 --logger-summary-json=/evidence/infection-final-summary.json Asset.php
+              --min-msi=50 --logger-summary-json=/evidence/infection-final-summary.json Asset.php
           python -B tests/team/check_mutation.py
       - name: Scan PHP source and enforce the SonarQube gate
         run: python -B tests/team/run_sonar.py --require-gate
@@ -183,3 +183,30 @@ jobs:
           test "$PHP_RESULT" = success
           test "$WORKFLOW_RESULT" = success
           test "$USMAN_RESULT" = success
+
+  deploy:
+    name: Deploy lab release
+    # No always(): if the gate fails or is skipped, this job is skipped and nothing is released.
+    needs: [gate]
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ github.event_name == 'pull_request' && 'lab-preview' || 'campus-lab' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build the release bundle from the gated commit
+        env:
+          RELEASE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          GATE_RUN: ${{ github.run_id }}
+        run: |
+          mkdir -p release
+          git archive --format=tar.gz -o "release/campus-laptop-loans-${RELEASE_SHA}.tar.gz" HEAD
+          printf '{"commit":"%s","built_from":"%s","gate_run":"%s","event":"%s"}\n' \
+            "$RELEASE_SHA" "$(git rev-parse HEAD)" "$GATE_RUN" "${{ github.event_name }}" > release/release-manifest.json
+          cat release/release-manifest.json
+      - name: Publish the release bundle for the lab
+        uses: actions/upload-artifact@v7
+        with:
+          name: lab-release-${{ github.event.pull_request.head.sha || github.sha }}
+          path: release/
