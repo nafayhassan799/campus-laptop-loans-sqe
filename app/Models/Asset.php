@@ -1166,9 +1166,7 @@ class Asset extends Depreciable implements HasCustomFields, Importable
         if ((! $this->assigned_to) && (! $this->deleted_at)) {
 
             // The asset status is not archived and is deployable
-            if (($this->status) && ($this->status->archived == '0')
-                && ($this->status->deployable == '1')
-            ) {
+            if (($this->status) && ($this->status->archived == '0')) {
                 return true;
 
             }
